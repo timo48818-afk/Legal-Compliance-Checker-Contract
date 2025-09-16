@@ -5,6 +5,10 @@
 (define-constant ERR_INVALID_STATUS (err u103))
 (define-constant ERR_EXPIRED (err u104))
 (define-constant ERR_INVALID_ENTITY (err u105))
+(define-constant ERR_INVALID_SCORE (err u106))
+(define-constant BASE_SCORE u100)
+(define-constant MAX_SCORE u1000)
+(define-constant MIN_SCORE u0)
 
 (define-data-var contract-admin principal CONTRACT_OWNER)
 (define-data-var requirement-counter uint u0)
@@ -78,6 +82,27 @@
         changed-by: principal,
         reason: (string-ascii 300),
     }
+)
+
+(define-map entity-scores
+    principal
+    {
+        current-score: uint,
+        total-requirements: uint,
+        compliant-count: uint,
+        non-compliant-count: uint,
+        pending-count: uint,
+        on-time-submissions: uint,
+        late-submissions: uint,
+        revocations: uint,
+        last-updated: uint,
+        score-tier: (string-ascii 20),
+    }
+)
+
+(define-map scoring-parameters
+    (string-ascii 50)
+    uint
 )
 
 (define-read-only (get-contract-admin)
@@ -258,6 +283,7 @@
             expires-at: (+ current-block u5000),
             notes: evidence-description,
         })
+        (update-entity-score-data tx-sender "pending-review")
         (ok true)
     )
 )
@@ -302,6 +328,7 @@
             expires-at: (+ current-block validity-period),
             notes: "Compliance approved",
         })
+        (update-entity-score-data entity "compliant")
         (ok true)
     )
 )
@@ -346,6 +373,7 @@
             expires-at: u0,
             notes: reason,
         })
+        (update-entity-score-data entity "non-compliant")
         (ok true)
     )
 )
@@ -508,6 +536,7 @@
             expires-at: u0,
             notes: revocation-reason,
         })
+        (update-entity-score-data entity "revoked")
         (ok true)
     )
 )
@@ -784,4 +813,313 @@
             (ok true)
         )
     )
+)
+
+(define-private (calculate-compliance-score (entity principal))
+    (let ((score-data (default-to {
+            current-score: BASE_SCORE,
+            total-requirements: u0,
+            compliant-count: u0,
+            non-compliant-count: u0,
+            pending-count: u0,
+            on-time-submissions: u0,
+            late-submissions: u0,
+            revocations: u0,
+            last-updated: u0,
+            score-tier: "unrated",
+        }
+            (map-get? entity-scores entity)
+        )))
+        (let (
+                (total (get total-requirements score-data))
+                (compliant (get compliant-count score-data))
+                (non-compliant (get non-compliant-count score-data))
+                (revocations (get revocations score-data))
+                (on-time (get on-time-submissions score-data))
+                (late (get late-submissions score-data))
+                (base-score BASE_SCORE)
+            )
+            (if (is-eq total u0)
+                base-score
+                (let (
+                        (compliance-ratio (/ (* compliant u100) total))
+                        (penalty-score (* non-compliant u20))
+                        (revocation-penalty (* revocations u50))
+                        (timeliness-bonus (if (> (+ on-time late) u0)
+                            (/ (* on-time u30) (+ on-time late))
+                            u0
+                        ))
+                        (calculated-score (+ base-score (/ (* compliance-ratio u6) u1)
+                            timeliness-bonus
+                        ))
+                    )
+                    (let ((final-score (- calculated-score (+ penalty-score revocation-penalty))))
+                        (if (> final-score MAX_SCORE)
+                            MAX_SCORE
+                            (if (< final-score MIN_SCORE)
+                                MIN_SCORE
+                                final-score
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+)
+
+(define-private (get-score-tier (score uint))
+    (if (>= score u800)
+        "excellent"
+        (if (>= score u600)
+            "good"
+            (if (>= score u400)
+                "fair"
+                (if (>= score u200)
+                    "poor"
+                    "critical"
+                )
+            )
+        )
+    )
+)
+
+(define-private (update-entity-score-data
+        (entity principal)
+        (status (string-ascii 20))
+    )
+    (let (
+            (current-data (default-to {
+                current-score: BASE_SCORE,
+                total-requirements: u0,
+                compliant-count: u0,
+                non-compliant-count: u0,
+                pending-count: u0,
+                on-time-submissions: u0,
+                late-submissions: u0,
+                revocations: u0,
+                last-updated: u0,
+                score-tier: "unrated",
+            }
+                (map-get? entity-scores entity)
+            ))
+            (current-block burn-block-height)
+        )
+        (let (
+                (updated-data (merge current-data {
+                    total-requirements: (+ (get total-requirements current-data) u1),
+                    compliant-count: (if (is-eq status "compliant")
+                        (+ (get compliant-count current-data) u1)
+                        (get compliant-count current-data)
+                    ),
+                    non-compliant-count: (if (is-eq status "non-compliant")
+                        (+ (get non-compliant-count current-data) u1)
+                        (get non-compliant-count current-data)
+                    ),
+                    pending-count: (if (is-eq status "pending-review")
+                        (+ (get pending-count current-data) u1)
+                        (get pending-count current-data)
+                    ),
+                    revocations: (if (is-eq status "revoked")
+                        (+ (get revocations current-data) u1)
+                        (get revocations current-data)
+                    ),
+                    last-updated: current-block,
+                }))
+                (new-score (calculate-compliance-score entity))
+            )
+            (map-set entity-scores entity
+                (merge updated-data {
+                    current-score: new-score,
+                    score-tier: (get-score-tier new-score),
+                })
+            )
+        )
+    )
+)
+
+(define-public (initialize-scoring-parameters)
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+        (map-set scoring-parameters "base-score" BASE_SCORE)
+        (map-set scoring-parameters "max-score" MAX_SCORE)
+        (map-set scoring-parameters "compliance-weight" u600)
+        (map-set scoring-parameters "timeliness-weight" u300)
+        (map-set scoring-parameters "penalty-weight" u200)
+        (ok true)
+    )
+)
+
+(define-public (calculate-entity-score (entity principal))
+    (begin
+        (asserts!
+            (or
+                (is-eq tx-sender entity)
+                (is-eq tx-sender (var-get contract-admin))
+                (is-authorized-auditor tx-sender)
+            )
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-some (get-entity-profile entity)) ERR_INVALID_ENTITY)
+
+        (let ((calculated-score (calculate-compliance-score entity)))
+            (update-entity-score-data entity "calculated")
+            (ok calculated-score)
+        )
+    )
+)
+
+(define-public (update-score-on-status-change
+        (entity principal)
+        (status (string-ascii 20))
+    )
+    (begin
+        (asserts!
+            (or
+                (is-eq tx-sender (var-get contract-admin))
+                (is-authorized-auditor tx-sender)
+            )
+            ERR_UNAUTHORIZED
+        )
+        (update-entity-score-data entity status)
+        (ok true)
+    )
+)
+
+(define-read-only (get-entity-score (entity principal))
+    (map-get? entity-scores entity)
+)
+
+(define-read-only (get-entity-score-summary (entity principal))
+    (match (get-entity-score entity)
+        score-data
+        {
+            entity: entity,
+            current-score: (get current-score score-data),
+            score-tier: (get score-tier score-data),
+            total-requirements: (get total-requirements score-data),
+            compliance-rate: (if (> (get total-requirements score-data) u0)
+                (/ (* (get compliant-count score-data) u100)
+                    (get total-requirements score-data)
+                )
+                u0
+            ),
+            last-updated: (get last-updated score-data),
+        }
+        {
+            entity: entity,
+            current-score: BASE_SCORE,
+            score-tier: "unrated",
+            total-requirements: u0,
+            compliance-rate: u0,
+            last-updated: u0,
+        }
+    )
+)
+
+(define-read-only (get-score-breakdown (entity principal))
+    (match (get-entity-score entity)
+        score-data
+        {
+            entity: entity,
+            compliant-count: (get compliant-count score-data),
+            non-compliant-count: (get non-compliant-count score-data),
+            pending-count: (get pending-count score-data),
+            revocations: (get revocations score-data),
+            on-time-submissions: (get on-time-submissions score-data),
+            late-submissions: (get late-submissions score-data),
+            total-requirements: (get total-requirements score-data),
+        }
+        {
+            entity: entity,
+            compliant-count: u0,
+            non-compliant-count: u0,
+            pending-count: u0,
+            revocations: u0,
+            on-time-submissions: u0,
+            late-submissions: u0,
+            total-requirements: u0,
+        }
+    )
+)
+
+(define-read-only (get-scoring-parameters)
+    {
+        base-score: (default-to BASE_SCORE (map-get? scoring-parameters "base-score")),
+        max-score: (default-to MAX_SCORE (map-get? scoring-parameters "max-score")),
+        compliance-weight: (default-to u600 (map-get? scoring-parameters "compliance-weight")),
+        timeliness-weight: (default-to u300 (map-get? scoring-parameters "timeliness-weight")),
+        penalty-weight: (default-to u200 (map-get? scoring-parameters "penalty-weight")),
+    }
+)
+
+(define-read-only (compare-entity-scores
+        (entity1 principal)
+        (entity2 principal)
+    )
+    (let (
+            (score1 (get current-score
+                (default-to {
+                    current-score: BASE_SCORE,
+                    total-requirements: u0,
+                    compliant-count: u0,
+                    non-compliant-count: u0,
+                    pending-count: u0,
+                    on-time-submissions: u0,
+                    late-submissions: u0,
+                    revocations: u0,
+                    last-updated: u0,
+                    score-tier: "unrated",
+                }
+                    (get-entity-score entity1)
+                )))
+            (score2 (get current-score
+                (default-to {
+                    current-score: BASE_SCORE,
+                    total-requirements: u0,
+                    compliant-count: u0,
+                    non-compliant-count: u0,
+                    pending-count: u0,
+                    on-time-submissions: u0,
+                    late-submissions: u0,
+                    revocations: u0,
+                    last-updated: u0,
+                    score-tier: "unrated",
+                }
+                    (get-entity-score entity2)
+                )))
+        )
+        {
+            entity1: entity1,
+            entity1-score: score1,
+            entity2: entity2,
+            entity2-score: score2,
+            comparison: (if (> score1 score2)
+                "entity1-higher"
+                (if (> score2 score1)
+                    "entity2-higher"
+                    "equal"
+                )
+            ),
+        }
+    )
+)
+
+(define-read-only (get-entities-by-score-tier (tier (string-ascii 20)))
+    {
+        tier: tier,
+        description: (if (is-eq tier "excellent")
+            "Score 800-1000: Outstanding compliance"
+            (if (is-eq tier "good")
+                "Score 600-799: Good compliance"
+                (if (is-eq tier "fair")
+                    "Score 400-599: Fair compliance"
+                    (if (is-eq tier "poor")
+                        "Score 200-399: Poor compliance"
+                        "Score 0-199: Critical compliance issues"
+                    )
+                )
+            )
+        ),
+    }
 )
