@@ -105,6 +105,33 @@
     uint
 )
 
+(define-map entity-compliance-thresholds
+    principal
+    {
+        threshold-score: uint,
+        is-active: bool,
+        set-at: uint,
+        set-by: principal,
+    }
+)
+
+(define-map escalation-events
+    {
+        entity: principal,
+        escalation-id: uint,
+    }
+    {
+        triggered-at: uint,
+        previous-score: uint,
+        current-score: uint,
+        threshold-breached: uint,
+        escalation-level: (string-ascii 20),
+        status: (string-ascii 20),
+    }
+)
+
+(define-data-var escalation-counter uint u0)
+
 (define-read-only (get-contract-admin)
     (var-get contract-admin)
 )
@@ -1122,4 +1149,144 @@
             )
         ),
     }
+)
+
+(define-public (set-compliance-threshold
+        (entity principal)
+        (threshold-score uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+        (asserts! (<= threshold-score MAX_SCORE) ERR_INVALID_SCORE)
+        (map-set entity-compliance-thresholds entity {
+            threshold-score: threshold-score,
+            is-active: true,
+            set-at: burn-block-height,
+            set-by: tx-sender,
+        })
+        (ok true)
+    )
+)
+
+(define-public (disable-compliance-threshold (entity principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+        (asserts! (is-some (map-get? entity-compliance-thresholds entity))
+            ERR_NOT_FOUND
+        )
+        (let ((threshold (unwrap! (map-get? entity-compliance-thresholds entity) ERR_NOT_FOUND)))
+            (map-set entity-compliance-thresholds entity
+                (merge threshold { is-active: false })
+            )
+            (ok true)
+        )
+    )
+)
+
+(define-read-only (get-compliance-threshold (entity principal))
+    (map-get? entity-compliance-thresholds entity)
+)
+
+(define-read-only (get-escalation-event
+        (entity principal)
+        (escalation-id uint)
+    )
+    (map-get? escalation-events {
+        entity: entity,
+        escalation-id: escalation-id,
+    })
+)
+
+(define-private (get-escalation-level (score-drop uint))
+    (if (>= score-drop u300)
+        "critical"
+        (if (>= score-drop u200)
+            "high"
+            (if (>= score-drop u100)
+                "medium"
+                "low"
+            )
+        )
+    )
+)
+
+(define-public (evaluate-and-escalate (entity principal))
+    (let (
+            (current-block burn-block-height)
+            (entity-score-data (map-get? entity-scores entity))
+            (threshold-data (map-get? entity-compliance-thresholds entity))
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (var-get contract-admin))
+                (is-authorized-auditor tx-sender)
+            )
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-some entity-score-data) ERR_INVALID_ENTITY)
+        (match threshold-data
+            threshold (let (
+                    (current-score (get current-score
+                        (unwrap! entity-score-data ERR_INVALID_ENTITY)
+                    ))
+                    (threshold-score (get threshold-score threshold))
+                    (is-threshold-active (get is-active threshold))
+                )
+                (if (and is-threshold-active (< current-score threshold-score))
+                    (let (
+                            (score-drop (- threshold-score current-score))
+                            (escalation-id (+ (var-get escalation-counter) u1))
+                            (escalation-level (get-escalation-level score-drop))
+                            (previous-score threshold-score)
+                        )
+                        (map-set escalation-events {
+                            entity: entity,
+                            escalation-id: escalation-id,
+                        } {
+                            triggered-at: current-block,
+                            previous-score: previous-score,
+                            current-score: current-score,
+                            threshold-breached: score-drop,
+                            escalation-level: escalation-level,
+                            status: "escalated",
+                        })
+                        (var-set escalation-counter escalation-id)
+                        (ok {
+                            escalation-triggered: true,
+                            escalation-id: escalation-id,
+                            escalation-level: escalation-level,
+                            score-drop: score-drop,
+                        })
+                    )
+                    (ok {
+                        escalation-triggered: false,
+                        escalation-id: u0,
+                        escalation-level: "none",
+                        score-drop: u0,
+                    })
+                )
+            )
+            (ok {
+                escalation-triggered: false,
+                escalation-id: u0,
+                escalation-level: "none",
+                score-drop: u0,
+            })
+        )
+    )
+)
+
+(define-read-only (is-below-threshold (entity principal))
+    (match (map-get? entity-scores entity)
+        entity-score-data (match (map-get? entity-compliance-thresholds entity)
+            threshold (and
+                (get is-active threshold)
+                (< (get current-score entity-score-data)
+                    (get threshold-score threshold)
+                )
+            )
+            false
+        )
+        false
+    )
 )
